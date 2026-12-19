@@ -1,12 +1,15 @@
 name: Build & Release rona-engine-sdcpp (ARM64)
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
         description: 'Release tag (e.g. v1.0.1)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.0.1'
 
 permissions:
   contents: write
@@ -38,8 +41,30 @@ jobs:
       - name: Package & Publish Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          (cd dist/arm64-v8a && zip -q ../../rona-engine-sdcpp-arm64-v8a-${TAG}.zip libsd_server.so libsd_cli.so libggml-htp-sd-*.so)
-          sha256sum rona-engine-sdcpp-arm64-v8a-${TAG}.zip > SHA256SUMS.txt
-          gh release create "$TAG" rona-engine-sdcpp-arm64-v8a-${TAG}.zip SHA256SUMS.txt --title "rona-engine-sdcpp $TAG" --notes "ARM64 16KB-aligned stable-diffusion.cpp prebuilt binaries with Hexagon NPU sphal loader, Adreno OpenCL, and Vulkan support." ||           gh release upload "$TAG" rona-engine-sdcpp-arm64-v8a-${TAG}.zip SHA256SUMS.txt --clobber
+          ZIP_NAME="rona-engine-sdcpp-arm64-v8a-${TAG}.zip"
+          (cd dist/arm64-v8a && zip -q "../../${ZIP_NAME}" libsd_server.so libsd_cli.so libggml-htp-sd-*.so)
+          sha256sum "${ZIP_NAME}" > SHA256SUMS.txt
+          ZIP_SHA=$(awk '{print $1}' SHA256SUMS.txt)
+          ZIP_SIZE=$(stat -c%s "${ZIP_NAME}")
+          cat > manifest.json <<EOF
+          {
+            "name": "rona-engine-sdcpp",
+            "version": "${TAG#v}",
+            "tag": "${TAG}",
+            "upstream": {
+              "repo": "l3utterfly/stable-diffusion.cpp",
+              "sha": "855b53a",
+              "ggml": "797b4b3"
+            },
+            "features": ["hexagon-htp-sphal", "opencl-adreno", "vulkan", "vid_gen", "webm", "webp"],
+            "asset": {
+              "name": "${ZIP_NAME}",
+              "size": ${ZIP_SIZE},
+              "sha256": "${ZIP_SHA}"
+            }
+          }
+          EOF
+          gh release create "$TAG" "${ZIP_NAME}" manifest.json SHA256SUMS.txt --title "rona-engine-sdcpp $TAG" --notes "ARM64 16KB-aligned stable-diffusion.cpp prebuilt binaries with Hexagon NPU v81 sphal loader, Adreno OpenCL, Vulkan, and native WebM/WebP video generation (vid_gen) support." || \
+          gh release upload "$TAG" "${ZIP_NAME}" manifest.json SHA256SUMS.txt --clobber

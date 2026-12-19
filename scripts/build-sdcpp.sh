@@ -590,7 +590,7 @@ git init /tmp/native-build/sdcpp
 git -C /tmp/native-build/sdcpp remote add origin https://github.com/l3utterfly/stable-diffusion.cpp.git
 git -C /tmp/native-build/sdcpp fetch --depth 1 origin 855b53a
 git -C /tmp/native-build/sdcpp checkout FETCH_HEAD
-git -C /tmp/native-build/sdcpp submodule update --init --recursive --depth 1 || \
+git -C /tmp/native-build/sdcpp submodule update --init --depth 1 ggml thirdparty/libwebp thirdparty/libwebm || \
   git -C /tmp/native-build/sdcpp submodule update --init --recursive
 echo "Pinned l3utterfly/stable-diffusion.cpp HEAD: $(git -C /tmp/native-build/sdcpp log -1 --oneline)"
 echo "Pinned l3utterfly/ggml HEAD: $(git -C /tmp/native-build/sdcpp/ggml log -1 --oneline)"
@@ -1235,8 +1235,10 @@ cmake -S . -B build-sd-npu -G Ninja \
   -DGGML_OPENMP=OFF \
   -DGGML_NATIVE=OFF \
   -DSD_OPENSSL=OFF \
-  -DSD_WEBP=OFF \
-  -DSD_WEBM=OFF \
+  -DSD_WEBP=ON \
+  -DSD_WEBM=ON \
+  -DSD_USE_SYSTEM_WEBP=OFF \
+  -DSD_USE_SYSTEM_WEBM=OFF \
   -DSD_BUILD_EXAMPLES=ON \
   -DSD_SERVER_BUILD_FRONTEND=OFF \
   -DSD_OPENCL=ON \
@@ -1321,7 +1323,7 @@ readelf -d "$OUT_DIR"/libsd_cli.so | grep NEEDED || true
 readelf -lW "$OUT_DIR"/libsd_cli.so | grep -E "LOAD|GNU_RELRO" || true
 for ELF in "$OUT_DIR"/libsd_server.so "$OUT_DIR"/libsd_cli.so; do
   readelf -d "$ELF" | grep -q "libvulkan.so"
-  if readelf -d "$ELF" | grep -qE "libc\+\+_shared\.so|libOpenCL\.so|libggml\.so|libggml-hexagon\.so"; then
+  if readelf -d "$ELF" | grep -qE "libc\+\+_shared\.so|libOpenCL\.so|libggml\.so|libggml-hexagon\.so|libwebp\.so|libwebm\.so"; then
     echo "ERROR: $ELF has unexpected dynamic library dependency"
     exit 1
   fi
