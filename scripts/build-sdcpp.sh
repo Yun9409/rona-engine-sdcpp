@@ -588,7 +588,7 @@ fi
 rm -rf /tmp/native-build/sdcpp
 git init /tmp/native-build/sdcpp
 git -C /tmp/native-build/sdcpp remote add origin https://github.com/l3utterfly/stable-diffusion.cpp.git
-git -C /tmp/native-build/sdcpp fetch --depth 1 origin 855b53a
+git -C /tmp/native-build/sdcpp fetch --depth 1 origin 855b53a212a5c60e21ade6db8e9b942d731ef4f6
 git -C /tmp/native-build/sdcpp checkout FETCH_HEAD
 git -C /tmp/native-build/sdcpp submodule update --init --depth 1 ggml thirdparty/libwebp thirdparty/libwebm || \
   git -C /tmp/native-build/sdcpp submodule update --init --recursive
