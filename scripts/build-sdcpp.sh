@@ -637,8 +637,16 @@ for old_uri, new_uri in [
 if not uri_replaced:
     raise RuntimeError(f"Missing skel URI anchor in {ghex_cpp}")
 
+# Keep opt_hostbuf=false by default on Android mobile SoCs (matches v1.0.1 / ggml 797b4b3):
+# opt_hostbuf=true exposes HTP0-HOST which consumes limited DSP IOVA and disables HMX tiling under all=disk.
+hostbuf_anchor = "bool   opt_hostbuf    = true;"
+if hostbuf_anchor not in ghex_src:
+    raise RuntimeError(f"Missing opt_hostbuf anchor in {ghex_cpp}")
+ghex_src = ghex_src.replace(hostbuf_anchor, "bool   opt_hostbuf    = false;", 1)
+
 # Guard ggml_hexagon_tensor_repack against measurement shadow tensors (0-byte dummy buffer / sentinel data=0x80)
-# and remove premature repacking from graph_optimize (graph_compute already repacks real resident weights).
+# while keeping graph_optimize repacking intact and ensuring graph_compute always repacks even on uid cache_hit
+# (when params-backend=all=disk reloads tensors from disk with cleared tensor->extra / HTP_TENSOR_TILED).
 repack_anchor = (
     "static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess) {\n"
     "    if (tensor->data == nullptr || ggml_hexagon_tensor_is_tiled(tensor) || !ggml_hexagon_tensor_can_tile(tensor)) {\n"
@@ -670,21 +678,128 @@ if repack_anchor not in ghex_src:
     raise RuntimeError(f"Missing ggml_hexagon_tensor_repack anchor in {ghex_cpp}")
 ghex_src = ghex_src.replace(repack_anchor, repack_repl, 1)
 
-opt_repack_anchor = (
-    '    HEX_VERBOSE("ggml-hex: %s graph-optimize n_nodes %d\\n", sess->c_name(), gf->n_nodes);\n\n'
-    "    ggml_hexagon_graph_repack(gf, sess);"
+gc_cache_anchor = (
+    "    bool cache_hit = (graph->uid != 0 && sess->cached_uid == graph->uid);\n"
+    "    if (cache_hit) {\n"
+    "        nodes_ptr = &sess->cached_nodes;\n"
+    "    } else {\n"
+    "        ggml_hexagon_graph_repack(graph, sess);"
 )
-opt_repack_repl = (
-    '    HEX_VERBOSE("ggml-hex: %s graph-optimize n_nodes %d\\n", sess->c_name(), gf->n_nodes);\n\n'
-    "    // Do not repack weight buffers during graph_optimize: ComputeWorkspace::measure runs\n"
-    "    // ggml_backend_sched_reserve_size with 0-byte dummy buffers and sentinel alignment pointers\n"
-    "    // (and clears tensor->extra on resident shadow copies). Actual repacking happens in\n"
-    "    // ggml_backend_hexagon_graph_compute once real weight buffers are bound."
+gc_cache_repl = (
+    "    // Always verify/repack real resident weights before cache_hit check (O(1) no-op if already tiled)\n"
+    "    // so disk-reloaded weights under params-backend=all=disk never dispatch untiled bytes to HMX kernels.\n"
+    "    ggml_hexagon_graph_repack(graph, sess);\n\n"
+    "    bool cache_hit = (graph->uid != 0 && sess->cached_uid == graph->uid);\n"
+    "    if (cache_hit) {\n"
+    "        nodes_ptr = &sess->cached_nodes;\n"
+    "    } else {"
 )
-if opt_repack_anchor not in ghex_src:
-    raise RuntimeError(f"Missing graph_optimize repack anchor in {ghex_cpp}")
-ghex_src = ghex_src.replace(opt_repack_anchor, opt_repack_repl, 1)
+if gc_cache_anchor not in ghex_src:
+    raise RuntimeError(f"Missing graph_compute cache_hit anchor in {ghex_cpp}")
+ghex_src = ghex_src.replace(gc_cache_anchor, gc_cache_repl, 1)
 ghex_cpp.write_text(ghex_src, encoding="utf-8")
+
+# Retry transient dspqueue_peek errors in htp_main_thread instead of exiting DSP consumer thread (llama.cpp #34637)
+htp_main = sd_root / "ggml/src/ggml-hexagon/htp/main.c"
+htp_main_src = htp_main.read_text(encoding="utf-8")
+peek_anchor = (
+    '    FARF(HIGH, "htp-main-thread: started");\n\n'
+    "    while (!atomic_load(&ctx->killed)) {\n"
+    "        uint32_t flags = 0;\n"
+    "        uint32_t num_buffers = 0;\n"
+    "        uint32_t message_length = 0;\n\n"
+    "        int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);\n"
+    "        if (err == 0) {\n"
+    "            process_ops(ctx);\n"
+    "        } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED) {\n"
+    "            continue;\n"
+    "        } else {\n"
+    '            FARF(ERROR, "dspqueue_peek failed: 0x%08x", (unsigned) err);\n'
+    "            break;\n"
+    "        }\n"
+    "    }"
+)
+peek_repl = (
+    '    FARF(HIGH, "htp-main-thread: started");\n'
+    "    unsigned n_err = 0;\n\n"
+    "    while (!atomic_load(&ctx->killed)) {\n"
+    "        uint32_t flags = 0;\n"
+    "        uint32_t num_buffers = 0;\n"
+    "        uint32_t message_length = 0;\n\n"
+    "        int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);\n"
+    "        if (err == 0) {\n"
+    "            n_err = 0;\n"
+    "            process_ops(ctx);\n"
+    "        } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED\n"
+    "#ifdef QURT_ETIMEDOUT\n"
+    "                   || err == QURT_ETIMEDOUT\n"
+    "#endif\n"
+    "        ) {\n"
+    "            continue;\n"
+    "        } else {\n"
+    "            ++n_err;\n"
+    "            if (err == AEE_EBADSTATE || err == AEE_EBADITEM || err == AEE_EBADPARM || n_err > 1000) {\n"
+    '                FARF(ERROR, "dspqueue_peek failed: 0x%08x (%u in a row), exiting", (unsigned) err, n_err);\n'
+    "                break;\n"
+    "            }\n"
+    "            if (n_err <= 8 || (n_err % 100) == 0) {\n"
+    '                FARF(ERROR, "dspqueue_peek failed: 0x%08x (%u in a row), retrying", (unsigned) err, n_err);\n'
+    "            }\n"
+    "            qurt_sleep(1000);\n"
+    "        }\n"
+    "    }"
+)
+if peek_anchor not in htp_main_src:
+    raise RuntimeError(f"Missing htp_main_thread dspqueue_peek anchor in {htp_main}")
+htp_main.write_text(htp_main_src.replace(peek_anchor, peek_repl, 1), encoding="utf-8")
+
+# Preserve HTP0 forward-LoRA safety on CPU-fallback matmuls (avoid inplace ADD onto CPU buffer)
+lora_hpp = sd_root / "src/model/adapter/lora.hpp"
+if lora_hpp.is_file():
+    lsrc = lora_hpp.read_text(encoding="utf-8")
+    add_diff_old = (
+        "    static ggml_tensor* add_out_diff(ggml_context* ctx, ggml_tensor* output, ggml_tensor* diff) {\n"
+        "        if (diff->op == GGML_OP_SCALE && !diff->view_src && diff->src[0]->op == GGML_OP_MUL_MAT &&\n"
+        "            output->type == GGML_TYPE_F32 && ggml_is_contiguous(output) && ggml_are_same_shape(output, diff)) {\n"
+        "            return ggml_add(ctx, output, diff);\n"
+        "        }\n"
+        "        return ggml_add_inplace(ctx, output, diff);\n"
+        "    }"
+    )
+    add_diff_new = (
+        "    static ggml_tensor* add_out_diff(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* output, ggml_tensor* diff) {\n"
+        "        const ggml_tensor* producer = output;\n"
+        "        while (producer != nullptr && producer->view_src != nullptr) {\n"
+        "            producer = producer->view_src;\n"
+        "        }\n"
+        "        if (backend != nullptr && producer != nullptr && !ggml_backend_supports_op(backend, producer)) {\n"
+        "            return ggml_add(ctx, output, diff);\n"
+        "        }\n"
+        "        if (diff->op == GGML_OP_SCALE && !diff->view_src && diff->src[0]->op == GGML_OP_MUL_MAT &&\n"
+        "            output->type == GGML_TYPE_F32 && ggml_is_contiguous(output) && ggml_are_same_shape(output, diff)) {\n"
+        "            return ggml_add(ctx, output, diff);\n"
+        "        }\n"
+        "        return ggml_add_inplace(ctx, output, diff);\n"
+        "    }"
+    )
+    if add_diff_old not in lsrc:
+        raise RuntimeError(f"Missing add_out_diff anchor in {lora_hpp}")
+    lsrc = lsrc.replace(add_diff_old, add_diff_new, 1)
+    lsrc = lsrc.replace("out = add_out_diff(ctx, out, out_diff);", "out = add_out_diff(ctx, runner_ctx->backend, out, out_diff);", 1)
+    lsrc = lsrc.replace("output                = ggml_add_inplace(ctx, output, out_diff);", "output                = add_out_diff(ctx, runner_ctx->backend, output, out_diff);", 1)
+    lsrc = lsrc.replace("output = add_out_diff(ctx, output, out_diff);", "output = add_out_diff(ctx, runner_ctx->backend, output, out_diff);", 1)
+    lora_hpp.write_text(lsrc, encoding="utf-8")
+    print(f"Patched {lora_hpp} with HTP0-safe non-inplace LoRA add on CPU-fallback outputs")
+
+# Preserve Z-Image txt_img cut in its own segment group so refiner blocks are not duplicated into prelude on HTP0
+zimg_hpp = sd_root / "src/model/diffusion/z_image.hpp"
+if zimg_hpp.is_file():
+    zsrc = zimg_hpp.read_text(encoding="utf-8")
+    z_old = 'sd::ggml_graph_cut::mark_graph_cut(txt_img, "z_image.prelude", "txt_img");'
+    z_new = 'sd::ggml_graph_cut::mark_graph_cut(txt_img, "z_image.unified", "txt_img");'
+    if z_old in zsrc:
+        zimg_hpp.write_text(zsrc.replace(z_old, z_new, 1), encoding="utf-8")
+        print(f"Patched {zimg_hpp} with dedicated z_image.unified graph cut group")
 
 htp_drv = sd_root / "ggml/src/ggml-hexagon/htp-drv.cpp"
 drv_src = htp_drv.read_text(encoding="utf-8")
