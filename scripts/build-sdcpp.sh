@@ -631,11 +631,60 @@ for old_uri, new_uri in [
     ),
 ]:
     if old_uri in ghex_src:
-        ghex_cpp.write_text(ghex_src.replace(old_uri, new_uri, 1), encoding="utf-8")
+        ghex_src = ghex_src.replace(old_uri, new_uri, 1)
         uri_replaced = True
         break
 if not uri_replaced:
     raise RuntimeError(f"Missing skel URI anchor in {ghex_cpp}")
+
+# Guard ggml_hexagon_tensor_repack against measurement shadow tensors (0-byte dummy buffer / sentinel data=0x80)
+# and remove premature repacking from graph_optimize (graph_compute already repacks real resident weights).
+repack_anchor = (
+    "static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess) {\n"
+    "    if (tensor->data == nullptr || ggml_hexagon_tensor_is_tiled(tensor) || !ggml_hexagon_tensor_can_tile(tensor)) {\n"
+    "        return;\n"
+    "    }"
+)
+repack_repl = (
+    "static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess) {\n"
+    "    if (tensor == nullptr || tensor->data == nullptr || tensor->buffer == nullptr ||\n"
+    "        ggml_hexagon_tensor_is_tiled(tensor) || !ggml_hexagon_tensor_can_tile(tensor)) {\n"
+    "        return;\n"
+    "    }\n"
+    "    if (!ggml_backend_buffer_is_hexagon(tensor->buffer)) {\n"
+    "        return;\n"
+    "    }\n"
+    "    auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(tensor->buffer->context);\n"
+    "    const size_t req_size = ggml_backend_buft_get_alloc_size(tensor->buffer->buft, tensor);\n"
+    "    const size_t buf_size = ggml_backend_buffer_get_size(tensor->buffer);\n"
+    "    if (sbuf == nullptr || sbuf->base() == nullptr || buf_size < req_size) {\n"
+    "        return;\n"
+    "    }\n"
+    "    const uintptr_t base_addr = (uintptr_t) sbuf->base();\n"
+    "    const uintptr_t data_addr = (uintptr_t) tensor->data;\n"
+    "    if (data_addr < base_addr || (data_addr - base_addr) > (buf_size - req_size)) {\n"
+    "        return;\n"
+    "    }"
+)
+if repack_anchor not in ghex_src:
+    raise RuntimeError(f"Missing ggml_hexagon_tensor_repack anchor in {ghex_cpp}")
+ghex_src = ghex_src.replace(repack_anchor, repack_repl, 1)
+
+opt_repack_anchor = (
+    '    HEX_VERBOSE("ggml-hex: %s graph-optimize n_nodes %d\\n", sess->c_name(), gf->n_nodes);\n\n'
+    "    ggml_hexagon_graph_repack(gf, sess);"
+)
+opt_repack_repl = (
+    '    HEX_VERBOSE("ggml-hex: %s graph-optimize n_nodes %d\\n", sess->c_name(), gf->n_nodes);\n\n'
+    "    // Do not repack weight buffers during graph_optimize: ComputeWorkspace::measure runs\n"
+    "    // ggml_backend_sched_reserve_size with 0-byte dummy buffers and sentinel alignment pointers\n"
+    "    // (and clears tensor->extra on resident shadow copies). Actual repacking happens in\n"
+    "    // ggml_backend_hexagon_graph_compute once real weight buffers are bound."
+)
+if opt_repack_anchor not in ghex_src:
+    raise RuntimeError(f"Missing graph_optimize repack anchor in {ghex_cpp}")
+ghex_src = ghex_src.replace(opt_repack_anchor, opt_repack_repl, 1)
+ghex_cpp.write_text(ghex_src, encoding="utf-8")
 
 htp_drv = sd_root / "ggml/src/ggml-hexagon/htp-drv.cpp"
 drv_src = htp_drv.read_text(encoding="utf-8")
@@ -739,7 +788,7 @@ if prompt_cpp.is_file():
             "        const auto kora_te_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - kora_te_t0).count();\n"
             '        LOG_INFO("[KORA-STAGE] te_ms=%lld", (long long)kora_te_ms);'
         )
-        prompt_cpp.write_text(psrc.replace(p_anchor, p_repl, 1), encoding="utf-8")
+        prompt_cpp.write_text(psrc.replace(p_anchor, p_repl), encoding="utf-8")
         print(f"Patched {prompt_cpp} with [KORA-STAGE] conditioning timing")
 
 samp_cpp = sd_root / "src/dgl/ops/sampling.cpp"
