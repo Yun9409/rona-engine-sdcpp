@@ -586,23 +586,24 @@ if [ ! -f /tmp/sd-ocl-sdk/lib/libOpenCL.a ]; then
   exit 1
 fi
 rm -rf /tmp/native-build/sdcpp
-SDCPP_REF="${SDCPP_REF:-96eeca11791fd14f30ef355706e9f9221aa99b4d}"
 git init /tmp/native-build/sdcpp
-git -C /tmp/native-build/sdcpp remote add origin https://github.com/leejet/stable-diffusion.cpp.git
+git -C /tmp/native-build/sdcpp remote add origin https://github.com/l3utterfly/stable-diffusion.cpp.git
+SDCPP_REF="${SDCPP_REF:-855b53a212a5c60e21ade6db8e9b942d731ef4f6}"
 git -C /tmp/native-build/sdcpp fetch --depth 1 origin "$SDCPP_REF"
 git -C /tmp/native-build/sdcpp checkout FETCH_HEAD
 git -C /tmp/native-build/sdcpp submodule update --init --depth 1 ggml thirdparty/libwebp thirdparty/libwebm || \
   git -C /tmp/native-build/sdcpp submodule update --init --recursive
-echo "Pinned leejet/stable-diffusion.cpp HEAD: $(git -C /tmp/native-build/sdcpp log -1 --oneline)"
-echo "Pinned leejet/ggml HEAD: $(git -C /tmp/native-build/sdcpp/ggml log -1 --oneline)"
-# Apply verified Android/Adreno OpenCL + Hexagon NPU (HTP0 v81 sphal) + SD server patches on upstream master-1282-96eeca1
+echo "Pinned l3utterfly/stable-diffusion.cpp HEAD: $(git -C /tmp/native-build/sdcpp log -1 --oneline)"
+echo "Pinned l3utterfly/ggml HEAD: $(git -C /tmp/native-build/sdcpp/ggml log -1 --oneline)"
+# Apply verified Android/Adreno OpenCL + Hexagon NPU + SD server patches on pinned upstream commit (855b53a) + ggml (797b4b3)
 python3 - << 'PY_SD_PATCH'
 from pathlib import Path
 
 sd_root = Path("/tmp/native-build/sdcpp")
 
 # 1) Distinct SD Hexagon DSP skeleton names (libggml-htp-sd-v*.so) so llama.cpp's libggml-htp-v*.so
-#    never collides or gets overwritten + Android HTP0 v81 sphal (libvndksupport.so) & FastRPC fallback
+#    never collides or gets overwritten (llama.cpp master vs l3utterfly/ggml htp-ops.h opcodes differ)
+#    + FastRPC libcdsprpc.so vendor fallback paths
 htp_cm = sd_root / "ggml/src/ggml-hexagon/htp/CMakeLists.txt"
 htp_cm_src = htp_cm.read_text(encoding="utf-8")
 old_htp_lib = "set(HTP_LIB ggml-htp-${DSP_VERSION})"
@@ -619,84 +620,98 @@ hex_cm.write_text(hex_cm_src.replace(old_skel_list, "list(APPEND HTP_SKELS ${CMA
 
 ghex_cpp = sd_root / "ggml/src/ggml-hexagon/ggml-hexagon.cpp"
 ghex_src = ghex_cpp.read_text(encoding="utf-8")
-uri_replaced = False
-for old_uri, new_uri in [
-    (
-        'const std::string htp_uri = prefix + "libggml-htp-v" + std::to_string(opt_arch) +',
-        'const std::string htp_uri = prefix + "libggml-htp-sd-v" + std::to_string(opt_arch) +',
-    ),
-    (
-        'snprintf(htp_uri, sizeof(htp_uri), "file:///libggml-htp-v%u.so?htp_iface_skel_handle_invoke&_modver=1.0", opt_arch);',
-        'snprintf(htp_uri, sizeof(htp_uri), "file:///libggml-htp-sd-v%u.so?htp_iface_skel_handle_invoke&_modver=1.0", opt_arch);',
-    ),
-]:
-    if old_uri in ghex_src:
-        ghex_src = ghex_src.replace(old_uri, new_uri, 1)
-        uri_replaced = True
-        break
-if not uri_replaced:
+old_uri = 'snprintf(htp_uri, sizeof(htp_uri), "file:///libggml-htp-v%u.so?htp_iface_skel_handle_invoke&_modver=1.0", opt_arch);'
+new_uri = 'snprintf(htp_uri, sizeof(htp_uri), "file:///libggml-htp-sd-v%u.so?htp_iface_skel_handle_invoke&_modver=1.0", opt_arch);'
+if old_uri not in ghex_src:
     raise RuntimeError(f"Missing skel URI anchor in {ghex_cpp}")
+ghex_src = ghex_src.replace(old_uri, new_uri, 1)
 
-# Keep opt_hostbuf=false by default on Android mobile SoCs (matches v1.0.1 / ggml 797b4b3):
-# opt_hostbuf=true exposes HTP0-HOST which consumes limited DSP IOVA and disables HMX tiling under all=disk.
-hostbuf_anchor = "bool   opt_hostbuf    = true;"
-if hostbuf_anchor not in ghex_src:
-    raise RuntimeError(f"Missing opt_hostbuf anchor in {ghex_cpp}")
-ghex_src = ghex_src.replace(hostbuf_anchor, "bool   opt_hostbuf    = false;", 1)
-
-# Guard ggml_hexagon_tensor_repack against measurement shadow tensors (0-byte dummy buffer / sentinel data=0x80)
-# while keeping graph_optimize repacking intact and ensuring graph_compute always repacks even on uid cache_hit
-# (when params-backend=all=disk reloads tensors from disk with cleared tensor->extra / HTP_TENSOR_TILED).
-repack_anchor = (
-    "static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess) {\n"
-    "    if (tensor->data == nullptr || ggml_hexagon_tensor_is_tiled(tensor) || !ggml_hexagon_tensor_can_tile(tensor)) {\n"
-    "        return;\n"
-    "    }"
-)
-repack_repl = (
-    "static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess) {\n"
-    "    if (tensor == nullptr || tensor->data == nullptr || tensor->buffer == nullptr ||\n"
-    "        ggml_hexagon_tensor_is_tiled(tensor) || !ggml_hexagon_tensor_can_tile(tensor)) {\n"
+# Defensive bounds guard on runtime weight repacking (prevents 0x80 / shadow-buffer SIGSEGV)
+# and ensure cache_hit re-verifies repacking for disk-reloaded weights under params-backend=all=disk.
+gc_sig_anchor = "static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {"
+gc_helper_and_sig = (
+    "static void kora_hexagon_safe_repack_tensor(ggml_tensor * src0, ggml_hexagon_session * sess) {\n"
+    "    if (src0 == nullptr || src0->data == nullptr || src0->buffer == nullptr || !htp_needs_repack(src0)) {\n"
     "        return;\n"
     "    }\n"
-    "    if (!ggml_backend_buffer_is_hexagon(tensor->buffer)) {\n"
+    "    if (!ggml_backend_buffer_is_hexagon(src0->buffer)) {\n"
     "        return;\n"
     "    }\n"
-    "    auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(tensor->buffer->context);\n"
-    "    const size_t req_size = ggml_backend_buft_get_alloc_size(tensor->buffer->buft, tensor);\n"
-    "    const size_t buf_size = ggml_backend_buffer_get_size(tensor->buffer);\n"
-    "    if (sbuf == nullptr || sbuf->base() == nullptr || buf_size < req_size) {\n"
+    "    auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(src0->buffer->context);\n"
+    "    const size_t req_size = ggml_nbytes(src0);\n"
+    "    const size_t buf_size = ggml_backend_buffer_get_size(src0->buffer);\n"
+    "    if (sbuf == nullptr || sbuf->base() == nullptr || req_size == 0 || buf_size < req_size) {\n"
     "        return;\n"
     "    }\n"
     "    const uintptr_t base_addr = (uintptr_t) sbuf->base();\n"
-    "    const uintptr_t data_addr = (uintptr_t) tensor->data;\n"
+    "    const uintptr_t data_addr = (uintptr_t) src0->data;\n"
     "    if (data_addr < base_addr || (data_addr - base_addr) > (buf_size - req_size)) {\n"
     "        return;\n"
-    "    }"
+    "    }\n"
+    '    HEX_TRACE("repack.begin tensor=%s bytes=%zu\\n", src0->name, req_size);\n'
+    '    HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\\n", sess->c_name(), htp_format_tensor(src0, HTP_OPFMT_TENSOR).c_str(), req_size);\n'
+    "    std::vector<uint8_t> raw(req_size);\n"
+    "    memcpy(raw.data(), src0->data, raw.size());\n"
+    "    htp_repack_tensor_tiled(src0, raw.data(), raw.size());\n"
+    "    auto * extra = (htp_tensor_extra *) src0->extra;\n"
+    "    if (extra != nullptr) {\n"
+    "        extra->flags |= HTP_TENSOR_TILED;\n"
+    "    }\n"
+    '    HEX_TRACE("repack.end tensor=%s\\n", src0->name);\n'
+    "}\n\n"
+    + gc_sig_anchor
 )
-if repack_anchor not in ghex_src:
-    raise RuntimeError(f"Missing ggml_hexagon_tensor_repack anchor in {ghex_cpp}")
-ghex_src = ghex_src.replace(repack_anchor, repack_repl, 1)
+if gc_sig_anchor not in ghex_src:
+    raise RuntimeError(f"Missing graph_compute signature anchor in {ghex_cpp}")
+ghex_src = ghex_src.replace(gc_sig_anchor, gc_helper_and_sig, 1)
 
-gc_cache_anchor = (
-    "    bool cache_hit = (graph->uid != 0 && sess->cached_uid == graph->uid);\n"
-    "    if (cache_hit) {\n"
-    "        nodes_ptr = &sess->cached_nodes;\n"
-    "    } else {\n"
-    "        ggml_hexagon_graph_repack(graph, sess);"
-)
-gc_cache_repl = (
-    "    // Always verify/repack real resident weights before cache_hit check (O(1) no-op if already tiled)\n"
-    "    // so disk-reloaded weights under params-backend=all=disk never dispatch untiled bytes to HMX kernels.\n"
-    "    ggml_hexagon_graph_repack(graph, sess);\n\n"
+gc_cache_hit_old = (
     "    bool cache_hit = (graph->uid != 0 && sess->cached_uid == graph->uid);\n"
     "    if (cache_hit) {\n"
     "        nodes_ptr = &sess->cached_nodes;\n"
     "    } else {"
 )
-if gc_cache_anchor not in ghex_src:
+gc_cache_hit_new = (
+    "    bool cache_hit = (graph->uid != 0 && sess->cached_uid == graph->uid);\n"
+    "    if (cache_hit) {\n"
+    "        nodes_ptr = &sess->cached_nodes;\n"
+    "        for (const auto & node : *nodes_ptr) {\n"
+    "            if (node.opcode == HTP_OP_MUL_MAT || node.opcode == HTP_OP_MUL_MAT_ID ||\n"
+    "                node.opcode == HTP_OP_MUL_MAT_SEGMENTED || node.opcode == HTP_OP_GET_ROWS) {\n"
+    "                kora_hexagon_safe_repack_tensor(node.node->src[0], sess);\n"
+    "            }\n"
+    "        }\n"
+    "    } else {"
+)
+if gc_cache_hit_old not in ghex_src:
     raise RuntimeError(f"Missing graph_compute cache_hit anchor in {ghex_cpp}")
-ghex_src = ghex_src.replace(gc_cache_anchor, gc_cache_repl, 1)
+ghex_src = ghex_src.replace(gc_cache_hit_old, gc_cache_hit_new, 1)
+
+gc_inline_repack_old = (
+    "            if (node.opcode == HTP_OP_MUL_MAT || node.opcode == HTP_OP_MUL_MAT_ID ||\n"
+    "                node.opcode == HTP_OP_MUL_MAT_SEGMENTED || node.opcode == HTP_OP_GET_ROWS) {\n"
+    "                ggml_tensor * src0 = node.node->src[0];\n"
+    "                if (htp_needs_repack(src0)) {\n"
+    '                    HEX_TRACE("repack.begin tensor=%s bytes=%zu\\n", src0->name, ggml_nbytes(src0));\n'
+    '                    HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\\n", sess->c_name(), htp_format_tensor(src0, HTP_OPFMT_TENSOR).c_str(), ggml_nbytes(src0));\n'
+    "                    std::vector<uint8_t> raw(ggml_nbytes(src0));\n"
+    "                    memcpy(raw.data(), src0->data, raw.size());\n"
+    "                    htp_repack_tensor_tiled(src0, raw.data(), raw.size());\n"
+    "                    auto * extra = (htp_tensor_extra *) src0->extra;\n"
+    "                    extra->flags |= HTP_TENSOR_TILED;\n"
+    '                    HEX_TRACE("repack.end tensor=%s\\n", src0->name);\n'
+    "                }\n"
+    "            }"
+)
+gc_inline_repack_new = (
+    "            if (node.opcode == HTP_OP_MUL_MAT || node.opcode == HTP_OP_MUL_MAT_ID ||\n"
+    "                node.opcode == HTP_OP_MUL_MAT_SEGMENTED || node.opcode == HTP_OP_GET_ROWS) {\n"
+    "                kora_hexagon_safe_repack_tensor(node.node->src[0], sess);\n"
+    "            }"
+)
+if gc_inline_repack_old not in ghex_src:
+    raise RuntimeError(f"Missing graph_compute inline repack anchor in {ghex_cpp}")
+ghex_src = ghex_src.replace(gc_inline_repack_old, gc_inline_repack_new, 1)
 ghex_cpp.write_text(ghex_src, encoding="utf-8")
 
 # Retry transient dspqueue_peek errors in htp_main_thread instead of exiting DSP consumer thread (llama.cpp #34637)
@@ -753,54 +768,6 @@ if peek_anchor not in htp_main_src:
     raise RuntimeError(f"Missing htp_main_thread dspqueue_peek anchor in {htp_main}")
 htp_main.write_text(htp_main_src.replace(peek_anchor, peek_repl, 1), encoding="utf-8")
 
-# Preserve HTP0 forward-LoRA safety on CPU-fallback matmuls (avoid inplace ADD onto CPU buffer)
-lora_hpp = sd_root / "src/model/adapter/lora.hpp"
-if lora_hpp.is_file():
-    lsrc = lora_hpp.read_text(encoding="utf-8")
-    add_diff_old = (
-        "    static ggml_tensor* add_out_diff(ggml_context* ctx, ggml_tensor* output, ggml_tensor* diff) {\n"
-        "        if (diff->op == GGML_OP_SCALE && !diff->view_src && diff->src[0]->op == GGML_OP_MUL_MAT &&\n"
-        "            output->type == GGML_TYPE_F32 && ggml_is_contiguous(output) && ggml_are_same_shape(output, diff)) {\n"
-        "            return ggml_add(ctx, output, diff);\n"
-        "        }\n"
-        "        return ggml_add_inplace(ctx, output, diff);\n"
-        "    }"
-    )
-    add_diff_new = (
-        "    static ggml_tensor* add_out_diff(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* output, ggml_tensor* diff) {\n"
-        "        const ggml_tensor* producer = output;\n"
-        "        while (producer != nullptr && producer->view_src != nullptr) {\n"
-        "            producer = producer->view_src;\n"
-        "        }\n"
-        "        if (backend != nullptr && producer != nullptr && !ggml_backend_supports_op(backend, producer)) {\n"
-        "            return ggml_add(ctx, output, diff);\n"
-        "        }\n"
-        "        if (diff->op == GGML_OP_SCALE && !diff->view_src && diff->src[0]->op == GGML_OP_MUL_MAT &&\n"
-        "            output->type == GGML_TYPE_F32 && ggml_is_contiguous(output) && ggml_are_same_shape(output, diff)) {\n"
-        "            return ggml_add(ctx, output, diff);\n"
-        "        }\n"
-        "        return ggml_add_inplace(ctx, output, diff);\n"
-        "    }"
-    )
-    if add_diff_old not in lsrc:
-        raise RuntimeError(f"Missing add_out_diff anchor in {lora_hpp}")
-    lsrc = lsrc.replace(add_diff_old, add_diff_new, 1)
-    lsrc = lsrc.replace("out = add_out_diff(ctx, out, out_diff);", "out = add_out_diff(ctx, runner_ctx->backend, out, out_diff);", 1)
-    lsrc = lsrc.replace("output                = ggml_add_inplace(ctx, output, out_diff);", "output                = add_out_diff(ctx, runner_ctx->backend, output, out_diff);", 1)
-    lsrc = lsrc.replace("output = add_out_diff(ctx, output, out_diff);", "output = add_out_diff(ctx, runner_ctx->backend, output, out_diff);", 1)
-    lora_hpp.write_text(lsrc, encoding="utf-8")
-    print(f"Patched {lora_hpp} with HTP0-safe non-inplace LoRA add on CPU-fallback outputs")
-
-# Preserve Z-Image txt_img cut in its own segment group so refiner blocks are not duplicated into prelude on HTP0
-zimg_hpp = sd_root / "src/model/diffusion/z_image.hpp"
-if zimg_hpp.is_file():
-    zsrc = zimg_hpp.read_text(encoding="utf-8")
-    z_old = 'sd::ggml_graph_cut::mark_graph_cut(txt_img, "z_image.prelude", "txt_img");'
-    z_new = 'sd::ggml_graph_cut::mark_graph_cut(txt_img, "z_image.unified", "txt_img");'
-    if z_old in zsrc:
-        zimg_hpp.write_text(zsrc.replace(z_old, z_new, 1), encoding="utf-8")
-        print(f"Patched {zimg_hpp} with dedicated z_image.unified graph cut group")
-
 htp_drv = sd_root / "ggml/src/ggml-hexagon/htp-drv.cpp"
 drv_src = htp_drv.read_text(encoding="utf-8")
 drv_anchor = "    dl_handle_ptr handle { dl_load_library(path) };"
@@ -838,16 +805,70 @@ drv_repl = (
     "    }"
 )
 htp_drv.write_text(drv_src.replace(drv_anchor, drv_repl, 1), encoding="utf-8")
-print("Patched ggml-hexagon with distinct libggml-htp-sd-v*.so skeletons + Android HTP0 v81 sphal/FastRPC fallback")
+print("Patched ggml-hexagon with distinct libggml-htp-sd-v*.so skeletons + Android sphal/FastRPC fallback")
 
-# 2) sd-server unbuffered stdio + crash signal logger
-#    (Upstream leejet/stable-diffusion.cpp master-1282 natively provides --cors-origins, --api-key, --output-dir, --no-media-view, --eager-load)
+# 2) sd-server CLI options (--cors-origins, --api-key, --output-dir, --no-media-view) + auth/CORS + unbuffered stdio + crash signal logger
+rt_h = sd_root / "examples/server/runtime.h"
+rh_src = rt_h.read_text(encoding="utf-8")
+rh_anchor = "    bool color               = false;"
+if "cors_origins" not in rh_src:
+    if rh_anchor not in rh_src:
+        raise RuntimeError(f"Missing SDSvrParams anchor in {rt_h}")
+    rh_repl = (
+        rh_anchor + "\n"
+        "    std::string cors_origins;\n"
+        "    std::string api_key;\n"
+        "    std::string output_dir;\n"
+        "    bool no_media_view       = false;"
+    )
+    rt_h.write_text(rh_src.replace(rh_anchor, rh_repl, 1), encoding="utf-8")
+
+rt_cpp = sd_root / "examples/server/runtime.cpp"
+rc_src = rt_cpp.read_text(encoding="utf-8")
+rc_str_anchor = '        {"", "--serve-html-path", "path to HTML file to serve at root (optional)", 0, &serve_html_path},'
+rc_bool_anchor = '        {"", "--color", "colors the logging tags according to level", true, &color},'
+if "--cors-origins" not in rc_src:
+    if rc_str_anchor not in rc_src or rc_bool_anchor not in rc_src:
+        raise RuntimeError(f"Missing SDSvrParams::get_options anchors in {rt_cpp}")
+    rc_src = rc_src.replace(
+        rc_str_anchor,
+        rc_str_anchor + "\n"
+        '        {"", "--cors-origins", "comma-separated CORS allowlist origins", 0, &cors_origins},\n'
+        '        {"", "--api-key", "optional Bearer/X-API-Key token", 0, &api_key},\n'
+        '        {"", "--output-dir", "output directory (optional)", 0, &output_dir},',
+        1,
+    )
+    rc_src = rc_src.replace(
+        rc_bool_anchor,
+        rc_bool_anchor + "\n"
+        '        {"", "--no-media-view", "disable media view endpoint", true, &no_media_view},',
+        1,
+    )
+    rt_cpp.write_text(rc_src, encoding="utf-8")
+
 srv = sd_root / "examples/server/main.cpp"
 src = srv.read_text(encoding="utf-8")
 sig = "int main(int argc, const char** argv) {"
+cors_old = (
+    "    svr.set_pre_routing_handler([](const httplib::Request& req, httplib::Response& res) {\n"
+    '        std::string origin = req.get_header_value("Origin");\n'
+    "        if (origin.empty()) {\n"
+    '            origin = "*";\n'
+    "        }\n"
+    '        res.set_header("Access-Control-Allow-Origin", origin);\n'
+    '        res.set_header("Access-Control-Allow-Credentials", "true");\n'
+    '        res.set_header("Access-Control-Allow-Methods", "*");\n'
+    '        res.set_header("Access-Control-Allow-Headers", "*");\n\n'
+    '        if (req.method == "OPTIONS") {\n'
+    "            res.status = 204;\n"
+    "            return httplib::Server::HandlerResponse::Handled;\n"
+    "        }\n"
+    "        return httplib::Server::HandlerResponse::Unhandled;\n"
+    "    });"
+)
 if "kora_sd_crash_signal_handler" not in src:
-    if sig not in src:
-        raise RuntimeError(f"Missing main.cpp anchor in {srv}")
+    if sig not in src or cors_old not in src:
+        raise RuntimeError(f"Missing main.cpp anchors in {srv}")
     hdr = (
         "#ifndef _WIN32\n"
         "#include <cstdio>\n"
@@ -875,76 +896,192 @@ if "kora_sd_crash_signal_handler" not in src:
         "    signal(SIGILL, kora_sd_crash_signal_handler);\n"
         "#endif\n"
     )
-    srv.write_text(hdr + src.replace(sig, hook, 1), encoding="utf-8")
-    print(f"Patched {srv} with unbuffered stdio + crash signal logger")
+    cors_new = (
+        "    svr.set_pre_routing_handler([&svr_params](const httplib::Request& req, httplib::Response& res) {\n"
+        '        std::string origin = req.get_header_value("Origin");\n'
+        '        std::string allow_origin = origin.empty() ? "*" : origin;\n'
+        "        if (!svr_params.cors_origins.empty()) {\n"
+        "            bool matched = false;\n"
+        "            std::string first_allowed;\n"
+        "            size_t start = 0;\n"
+        "            while (start <= svr_params.cors_origins.size()) {\n"
+        "                size_t comma = svr_params.cors_origins.find(',', start);\n"
+        "                std::string tok = (comma == std::string::npos)\n"
+        "                    ? svr_params.cors_origins.substr(start)\n"
+        "                    : svr_params.cors_origins.substr(start, comma - start);\n"
+        "                size_t b = tok.find_first_not_of(\" \\t\\r\\n\");\n"
+        "                size_t e = tok.find_last_not_of(\" \\t\\r\\n\");\n"
+        "                if (b != std::string::npos) {\n"
+        "                    tok = tok.substr(b, e - b + 1);\n"
+        "                    if (first_allowed.empty()) first_allowed = tok;\n"
+        '                    if (tok == "*" || (!origin.empty() && tok == origin)) { matched = true; break; }\n'
+        "                }\n"
+        "                if (comma == std::string::npos) break;\n"
+        "                start = comma + 1;\n"
+        "            }\n"
+        "            if (!origin.empty() && !matched) {\n"
+        "                res.status = 403;\n"
+        '                res.set_content("{\\"error\\":\\"Origin not allowed\\"}", "application/json");\n'
+        "                return httplib::Server::HandlerResponse::Handled;\n"
+        "            }\n"
+        '            allow_origin = !origin.empty() ? origin : (first_allowed.empty() ? "*" : first_allowed);\n'
+        "        }\n"
+        '        res.set_header("Access-Control-Allow-Origin", allow_origin);\n'
+        '        res.set_header("Access-Control-Allow-Credentials", "true");\n'
+        '        res.set_header("Access-Control-Allow-Methods", "*");\n'
+        '        res.set_header("Access-Control-Allow-Headers", "*");\n\n'
+        '        if (req.method == "OPTIONS") {\n'
+        "            res.status = 204;\n"
+        "            return httplib::Server::HandlerResponse::Handled;\n"
+        "        }\n"
+        "        if (!svr_params.api_key.empty()) {\n"
+        '            const std::string auth = req.get_header_value("Authorization");\n'
+        '            const std::string xkey = req.get_header_value("X-API-Key");\n'
+        '            const std::string expected_bearer = "Bearer " + svr_params.api_key;\n'
+        "            if (auth != expected_bearer && xkey != svr_params.api_key) {\n"
+        "                res.status = 401;\n"
+        '                res.set_content("{\\"error\\":\\"Unauthorized\\"}", "application/json");\n'
+        "                return httplib::Server::HandlerResponse::Handled;\n"
+        "            }\n"
+        "        }\n"
+        "        return httplib::Server::HandlerResponse::Unhandled;\n"
+        "    });"
+    )
+    src = hdr + src.replace(sig, hook, 1).replace(cors_old, cors_new, 1)
+    srv.write_text(src, encoding="utf-8")
+    print(f"Patched {srv} with unbuffered stdio, crash logger, CORS allowlist & API key guard")
 
-# 3) Flatten 2D [n, 1] ._weight_scale alongside upstream .weight_scale / .weight_s_channel
+# 3) MOSS-Image fused proj.qkv LoRA tensor joining
+lora_hpp = sd_root / "src/model/adapter/lora.hpp"
+if lora_hpp.is_file():
+    lsrc = lora_hpp.read_text(encoding="utf-8")
+    lora_anchor = "        tensor_preprocessed = true;\n        // I really hate these hardcoded processes."
+    if "layers.0.proj.qkv.weight" not in lsrc:
+        if lora_anchor not in lsrc:
+            raise RuntimeError(f"Expected MOSS LoRA anchor not found in {lora_hpp}")
+        moss_join = (
+            "        tensor_preprocessed = true;\n"
+            "        {\n"
+            "            bool fused_qkv = false;\n"
+            "            for (const auto& name : model_tensor_names) {\n"
+            '                if (contains(name, "layers.0.proj.qkv.weight")) {\n'
+            "                    fused_qkv = true;\n"
+            "                    break;\n"
+            "                }\n"
+            "            }\n"
+            "            if (fused_qkv) {\n"
+            "                static const std::vector<std::pair<std::string, std::string>> parts = {\n"
+            '                    {".proj.q.weight", ".proj.qkv.weight"},\n'
+            '                    {".proj.k.weight", ".proj.qkv.weight.1"},\n'
+            '                    {".proj.v.weight", ".proj.qkv.weight.2"},\n'
+            "                };\n"
+            "                std::unordered_map<std::string, ggml_tensor*> joined;\n"
+            "                size_t moved = 0;\n"
+            "                for (auto& [old_name, tensor] : lora_tensors) {\n"
+            "                    std::string new_name = old_name;\n"
+            "                    for (const auto& part : parts) {\n"
+            "                        size_t pos = old_name.find(part.first);\n"
+            "                        if (pos == std::string::npos) continue;\n"
+            "                        bool whole = true;\n"
+            "                        for (const auto& sibling : parts) {\n"
+            "                            std::string other = old_name;\n"
+            "                            other.replace(pos, part.first.size(), sibling.first);\n"
+            "                            whole = whole && lora_tensors.find(other) != lora_tensors.end();\n"
+            "                        }\n"
+            "                        if (whole) {\n"
+            "                            new_name.replace(pos, part.first.size(), part.second);\n"
+            "                            moved++;\n"
+            "                        }\n"
+            "                        break;\n"
+            "                    }\n"
+            "                    joined[new_name] = tensor;\n"
+            "                }\n"
+            "                lora_tensors = std::move(joined);\n"
+            "                if (moved > 0) {\n"
+            '                    LOG_INFO("LoRA q/k/v joined onto fused proj.qkv: %zu tensors, lora_file_path = %s", moved, file_path.c_str());\n'
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "        // I really hate these hardcoded processes."
+        )
+        lora_hpp.write_text(lsrc.replace(lora_anchor, moss_join, 1), encoding="utf-8")
+        print(f"Patched {lora_hpp} with MOSS-Image fused proj.qkv LoRA support")
+
+# 4) Flatten 2D [n, 1] .weight_scale / ._weight_scale / .weight_s_channel if missing
 st_cpp = sd_root / "src/model_io/safetensors_io.cpp"
 if st_cpp.is_file():
     st_src = st_cpp.read_text(encoding="utf-8")
     st_anchor = '} else if (ends_with(name, ".weight_scale") || ends_with(name, ".weight_s_channel")) {'
     if 'ends_with(name, "._weight_scale")' not in st_src and st_anchor in st_src:
-        st_repl = '} else if (ends_with(name, ".weight_scale") || ends_with(name, "._weight_scale") || ends_with(name, ".weight_s_channel")) {'
+        st_repl = (
+            '} else if (ends_with(name, ".weight_scale") || ends_with(name, "._weight_scale") || ends_with(name, ".weight_s_channel")) {\n'
+            "            if (tensor_storage.n_dims == 2 && tensor_storage.ne[0] == 1) {\n"
+            "                tensor_storage.ne[0]  = tensor_storage.ne[1];\n"
+            "                tensor_storage.ne[1]  = 1;\n"
+            "                tensor_storage.n_dims = 1;\n"
+            "            }"
+        )
         st_cpp.write_text(st_src.replace(st_anchor, st_repl, 1), encoding="utf-8")
-        print(f"Patched {st_cpp} to include ._weight_scale in 2D [n, 1] scale flattening")
+        print(f"Patched {st_cpp} to flatten 2D [n, 1] weight_scale tensors")
 
-# 4) Exact C++ 3-stage timing logs ([KORA-STAGE] stage / te_ms / dit_ms / vae_ms) in DGL ops
-prompt_cpp = sd_root / "src/dgl/ops/prompt.cpp"
-if prompt_cpp.is_file():
-    psrc = prompt_cpp.read_text(encoding="utf-8")
-    p_anchor = "        auto condition = model.get_learned_condition(params);"
-    if "[KORA-STAGE]" not in psrc and p_anchor in psrc:
-        if "#include <chrono>" not in psrc:
-            psrc = "#include <chrono>\n" + psrc
-        p_repl = (
-            '        LOG_INFO("[KORA-STAGE] stage=conditioning");\n'
-            "        const auto kora_te_t0 = std::chrono::steady_clock::now();\n"
-            "        auto condition = model.get_learned_condition(params);\n"
-            "        const auto kora_te_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - kora_te_t0).count();\n"
-            '        LOG_INFO("[KORA-STAGE] te_ms=%lld", (long long)kora_te_ms);'
-        )
-        prompt_cpp.write_text(psrc.replace(p_anchor, p_repl), encoding="utf-8")
-        print(f"Patched {prompt_cpp} with [KORA-STAGE] conditioning timing")
+# 5) Exact C++ 3-stage timing logs ([KORA-STAGE] stage / te_ms / dit_ms / vae_ms) in diffusion_engine.cpp & image.cpp
+de_cpp = sd_root / "src/pipeline/diffusion_engine.cpp"
+de_src = de_cpp.read_text(encoding="utf-8")
+te_old = "SDCondition StableDiffusionGGML::get_learned_condition(const ConditionerParams& params) {\n    return conditioning_cache_->get(*cond_stage_model, n_threads, params);\n}"
+te_new = (
+    "SDCondition StableDiffusionGGML::get_learned_condition(const ConditionerParams& params) {\n"
+    '    LOG_INFO("[KORA-STAGE] stage=conditioning");\n'
+    "    const int64_t kora_te_t0 = ggml_time_ms();\n"
+    "    auto kora_cond = conditioning_cache_->get(*cond_stage_model, n_threads, params);\n"
+    '    LOG_INFO("[KORA-STAGE] te_ms=%lld", (long long)(ggml_time_ms() - kora_te_t0));\n'
+    "    return kora_cond;\n"
+    "}"
+)
+vae_loop_old = "    for (;;) {\n        int tile_size_w = static_cast<int>(latents.shape()[0]);"
+vae_loop_new = (
+    '    LOG_INFO("[KORA-STAGE] stage=vae_decode");\n'
+    "    const int64_t kora_vae_t0 = ggml_time_ms();\n"
+    + vae_loop_old
+)
+vae_ret_old = "            return decoded;\n        }\n    }\n}"
+vae_ret_new = (
+    '            LOG_INFO("[KORA-STAGE] vae_ms=%lld tiled=%d", (long long)(ggml_time_ms() - kora_vae_t0), tiling_params.enabled ? 1 : 0);\n'
+    + vae_ret_old
+)
+if te_old not in de_src or vae_loop_old not in de_src or vae_ret_old not in de_src:
+    raise RuntimeError(f"Missing [KORA-STAGE] anchors in {de_cpp}")
+de_src = de_src.replace(te_old, te_new, 1).replace(vae_loop_old, vae_loop_new, 1).replace(vae_ret_old, vae_ret_new, 1)
+de_cpp.write_text(de_src, encoding="utf-8")
 
-samp_cpp = sd_root / "src/dgl/ops/sampling.cpp"
-if samp_cpp.is_file():
-    ssrc = samp_cpp.read_text(encoding="utf-8")
-    s_anchor = "        auto output = solver.execute(input, evaluate);"
-    if "[KORA-STAGE]" not in ssrc and s_anchor in ssrc:
-        if "#include <chrono>" not in ssrc:
-            ssrc = "#include <chrono>\n" + ssrc
-        s_repl = (
-            '        LOG_INFO("[KORA-STAGE] stage=sampling");\n'
-            "        const auto kora_dit_t0 = std::chrono::steady_clock::now();\n"
-            "        auto output = solver.execute(input, evaluate);\n"
-            "        const auto kora_dit_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - kora_dit_t0).count();\n"
-            '        LOG_INFO("[KORA-STAGE] dit_ms=%lld steps=%zu", (long long)kora_dit_ms, sigmas.size() > 0 ? sigmas.size() - 1 : (size_t)0);'
-        )
-        samp_cpp.write_text(ssrc.replace(s_anchor, s_repl, 1), encoding="utf-8")
-        print(f"Patched {samp_cpp} with [KORA-STAGE] sampling timing")
+img_cpp = sd_root / "src/pipeline/image.cpp"
+img_src = img_cpp.read_text(encoding="utf-8")
+samp_start_old = "            sd::Tensor<float> x_0 = sd->sample(sd->diffusion_model,"
+samp_end_old = '                LOG_INFO("sampling completed, taking %.2fs", (sampling_end - sampling_start) * 1.0f / 1000);'
+if samp_start_old not in img_src or samp_end_old not in img_src:
+    raise RuntimeError(f"Missing [KORA-STAGE] anchors in {img_cpp}")
+img_src = img_src.replace(
+    samp_start_old,
+    '            LOG_INFO("[KORA-STAGE] stage=sampling");\n' + samp_start_old,
+    1,
+).replace(
+    samp_end_old,
+    samp_end_old + '\n                LOG_INFO("[KORA-STAGE] dit_ms=%lld steps=%zu", (long long)(sampling_end - sampling_start), plan.sigmas.size() > 0 ? plan.sigmas.size() - 1 : (size_t)0);',
+    1,
+)
+img_cpp.write_text(img_src, encoding="utf-8")
+print("Patched diffusion_engine.cpp & image.cpp with [KORA-STAGE] 3-stage timing logs")
 
-vae_cpp = sd_root / "src/dgl/ops/vae.cpp"
-if vae_cpp.is_file():
-    vsrc = vae_cpp.read_text(encoding="utf-8")
-    v_anchor = "        auto output = model.decode_vae_latents(latent, latent.dim() == 5, packed);"
-    if "[KORA-STAGE]" not in vsrc and v_anchor in vsrc:
-        if "#include <chrono>" not in vsrc:
-            vsrc = "#include <chrono>\n" + vsrc
-        v_repl = (
-            '        LOG_INFO("[KORA-STAGE] stage=vae_decode");\n'
-            "        const auto kora_vae_t0 = std::chrono::steady_clock::now();\n"
-            "        auto output = model.decode_vae_latents(latent, latent.dim() == 5, packed);\n"
-            "        const auto kora_vae_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - kora_vae_t0).count();\n"
-            '        LOG_INFO("[KORA-STAGE] vae_ms=%lld tiled=0", (long long)kora_vae_ms);'
-        )
-        vae_cpp.write_text(vsrc.replace(v_anchor, v_repl, 1), encoding="utf-8")
-        print(f"Patched {vae_cpp} with [KORA-STAGE] vae_decode timing")
-
-# 5) Minimal KORA OpenCL safeguards & diagnostics on upstream leejet/ggml
+# 6) Minimal KORA OpenCL safeguards on l3utterfly/ggml (797b4b3)
+#    (797b4b3 already has fused_qknorm_rope.cl, GGML_OPENCL_YIELD_EVERY, GGML_OPENCL_FA_SPLIT_*, GGML_OPENCL_MM_MAX_GFLOP, dlsym clCreateBufferWithProperties, and 3/4 region.origin fixes)
 ocl_cpp = sd_root / "ggml/src/ggml-opencl/ggml-opencl.cpp"
 if not ocl_cpp.is_file():
     raise RuntimeError(f"Missing {ocl_cpp}")
 osrc = ocl_cpp.read_text(encoding="utf-8")
+
+region4_old = "            region.origin = extrad->offset;\n            region.size = (size_t)M * N * sizeof(float);"
+region4_new = "            region.origin = extrad->offset + dst->view_offs;\n            region.size = (size_t)M * N * sizeof(float);"
+if region4_old in osrc:
+    osrc = osrc.replace(region4_old, region4_new, 1)
 
 a7x_old = '    if (strstr(device_name, "730") ||\n        strstr(device_name, "740") ||\n        strstr(device_name, "750")) {'
 a7x_new = (
@@ -966,6 +1103,131 @@ a8x_new = (
 if a8x_old in osrc:
     osrc = osrc.replace(a8x_old, a8x_new, 1)
 
+load_fn_anchor = "static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {"
+if "static bool kora_ocl_fused_qkv_enabled()" not in osrc:
+    if load_fn_anchor not in osrc:
+        raise RuntimeError("Missing load_cl_kernels anchor in ggml-opencl.cpp")
+    osrc = osrc.replace(
+        load_fn_anchor,
+        "static bool kora_ocl_fused_qkv_enabled() {\n"
+        "    static const bool enabled = [] {\n"
+        '        const char * e = getenv("GGML_OPENCL_FUSED_QKV");\n'
+        "        return e != nullptr && atoi(e) == 1;\n"
+        "    }();\n"
+        "    return enabled;\n"
+        "}\n\n"
+        + load_fn_anchor,
+        1,
+    )
+
+fused_compile_old = (
+    "#ifdef GGML_OPENCL_USE_ADRENO_KERNELS\n"
+    "    // fused_qknorm_rope\n"
+    "    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO) {\n"
+    "#ifdef GGML_OPENCL_EMBED_KERNELS\n"
+    "        const std::string kernel_src {\n"
+    '            #include "fused_qknorm_rope.cl.h"\n'
+    "        };\n"
+    "#else\n"
+    '        const std::string kernel_src = read_file("fused_qknorm_rope.cl");\n'
+    "#endif\n"
+    "        cl_program program = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);\n\n"
+    "        CL_CHECK((backend_ctx->kernel_fused_qknorm_rope_f32 =\n"
+    '            clCreateKernel(program, "kernel_fused_qknorm_rope_f32", &err), err));\n'
+    "        CL_CHECK(clReleaseProgram(program));\n"
+    '        GGML_LOG_CONT(".");\n'
+    "    }\n"
+    "#endif // GGML_OPENCL_USE_ADRENO_KERNELS"
+)
+fused_compile_new = (
+    "#ifdef GGML_OPENCL_USE_ADRENO_KERNELS\n"
+    "    // fused_qknorm_rope (runtime-gated & non-fatal)\n"
+    "    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO && kora_ocl_fused_qkv_enabled()) {\n"
+    "#ifdef GGML_OPENCL_EMBED_KERNELS\n"
+    "        const std::string kernel_src {\n"
+    '            #include "fused_qknorm_rope.cl.h"\n'
+    "        };\n"
+    "#else\n"
+    '        const std::string kernel_src = read_file("fused_qknorm_rope.cl");\n'
+    "#endif\n"
+    "        cl_program program = cl_program_cache_try_load(\n"
+    "            backend_ctx->program_cache, backend_ctx->context, backend_ctx->device,\n"
+    "            kernel_src.c_str(), compile_opts);\n"
+    "        if (program == nullptr) {\n"
+    "            program = build_program_from_source_ex(\n"
+    "                backend_ctx->context, backend_ctx->device,\n"
+    '                kernel_src.c_str(), compile_opts, /*fatal=*/false, "fused_qknorm_rope");\n'
+    "            if (program != nullptr) {\n"
+    "                cl_program_cache_try_save(\n"
+    "                    backend_ctx->program_cache, program, backend_ctx->device,\n"
+    "                    kernel_src.c_str(), compile_opts);\n"
+    "            }\n"
+    "        }\n"
+    "        if (program != nullptr) {\n"
+    '            cl_kernel k = clCreateKernel(program, "kernel_fused_qknorm_rope_f32", &err);\n'
+    "            if (err == CL_SUCCESS && k != nullptr) {\n"
+    "                backend_ctx->kernel_fused_qknorm_rope_f32 = k;\n"
+    "            } else {\n"
+    '                fprintf(stderr, "[KORA-OCL-WARN] fused_qknorm_rope clCreateKernel failed (err=%d); disabling QKV fusion\\n", (int) err);\n'
+    "                fflush(stderr);\n"
+    "                backend_ctx->kernel_fused_qknorm_rope_f32 = nullptr;\n"
+    "            }\n"
+    "            clReleaseProgram(program);\n"
+    "        } else {\n"
+    '            fprintf(stderr, "[KORA-OCL-WARN] fused_qknorm_rope kernel build failed; continuing without QKV fusion\\n");\n'
+    "            fflush(stderr);\n"
+    "            backend_ctx->kernel_fused_qknorm_rope_f32 = nullptr;\n"
+    "        }\n"
+    '        GGML_LOG_CONT(".");\n'
+    "    }\n"
+    "#endif // GGML_OPENCL_USE_ADRENO_KERNELS"
+)
+if fused_compile_old not in osrc:
+    raise RuntimeError("Missing fused_qknorm_rope compile anchor in ggml-opencl.cpp")
+osrc = osrc.replace(fused_compile_old, fused_compile_new, 1)
+
+fused_dispatch_old = "        if (!backend_ctx->disable_fusion && backend_ctx->kernel_fused_qknorm_rope_f32 &&\n            node->op == GGML_OP_RMS_NORM && node->src[0]->op == GGML_OP_VIEW) {"
+fused_dispatch_new = "        if (kora_ocl_fused_qkv_enabled() && !backend_ctx->disable_fusion && backend_ctx->kernel_fused_qknorm_rope_f32 &&\n            node->op == GGML_OP_RMS_NORM && node->src[0]->op == GGML_OP_VIEW) {"
+if fused_dispatch_old not in osrc:
+    raise RuntimeError("Missing fused_qknorm_rope dispatch anchor in ggml-opencl.cpp")
+osrc = osrc.replace(fused_dispatch_old, fused_dispatch_new, 1)
+
+nm_yield_old = 'static int  nm_yield_every() { static const int v = [] { const char * e = getenv("GGML_OPENCL_YIELD_EVERY"); return e ? atoi(e) : 0; }(); return v; }\nstatic int  nm_yield_us()    { static const int v = [] { const char * e = getenv("GGML_OPENCL_YIELD_US"); return e ? atoi(e) : 2000; }(); return v; }'
+nm_yield_new = (
+    nm_yield_old + "\n"
+    'static int64_t kora_ocl_slice_us()  { static const int64_t v = [] { const char * e = getenv("GGML_OPENCL_YIELD_SLICE_US"); return e ? (int64_t) atoll(e) : 0; }(); return v; }\n'
+    "static int64_t & kora_ocl_last_us() { static int64_t t = 0; return t; }\n"
+    "static inline int64_t kora_ocl_now_us() {\n"
+    "    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();\n"
+    "}"
+)
+nm_yield_body_old = "static double nm_yield_now(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * node, bool chunk = false) {\n    const auto t0 = std::chrono::steady_clock::now();"
+nm_yield_body_new = (
+    "static double nm_yield_now(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * node, bool chunk = false) {\n"
+    "    const int64_t slice = kora_ocl_slice_us();\n"
+    "    if (slice > 0) {\n"
+    "        const int64_t now = kora_ocl_now_us();\n"
+    "        int64_t & last = kora_ocl_last_us();\n"
+    "        if (last == 0) { last = now; return 0.0; }\n"
+    "        if (now - last < slice) { return 0.0; }\n"
+    "    }\n"
+    "    const auto t0 = std::chrono::steady_clock::now();"
+)
+nm_yield_ret_old = "    if (nm_yield_us() > 0) {\n        std::this_thread::sleep_for(std::chrono::microseconds(nm_yield_us()));\n    }\n    return ms;"
+nm_yield_ret_new = (
+    "    if (nm_yield_us() > 0) {\n"
+    "        std::this_thread::sleep_for(std::chrono::microseconds(nm_yield_us()));\n"
+    "    }\n"
+    "    if (slice > 0) {\n"
+    "        kora_ocl_last_us() = kora_ocl_now_us();\n"
+    "    }\n"
+    "    return ms;"
+)
+if nm_yield_old not in osrc or nm_yield_body_old not in osrc or nm_yield_ret_old not in osrc:
+    raise RuntimeError("Missing nm_yield_now anchors in ggml-opencl.cpp")
+osrc = osrc.replace(nm_yield_old, nm_yield_new, 1).replace(nm_yield_body_old, nm_yield_body_new, 1).replace(nm_yield_ret_old, nm_yield_ret_new, 1)
+
+# Immediate unbuffered stderr visibility for OpenCL kernel compile errors, CL_CHECK failures, and load progress
 cl_check_old = (
     "        if (err_ != CL_SUCCESS) {                                   \\\n"
     '            GGML_LOG_ERROR("ggml_opencl: %s error %d at %s:%d\\n",  \\\n'
@@ -985,6 +1247,25 @@ cl_check_new = (
 if "[KORA-OCL-ERR]" not in osrc and cl_check_old in osrc:
     osrc = osrc.replace(cl_check_old, cl_check_new, 1)
 
+create_prog_err_old = (
+    "        if(err < 0) {\n"
+    '            GGML_LOG_ERROR("OpenCL error creating program");\n'
+    "            if (fatal) exit(1);\n"
+    "            return NULL;\n"
+    "        }"
+)
+create_prog_err_new = (
+    "        if(err < 0) {\n"
+    '            fprintf(stderr, "[KORA-OCL-ERR] clCreateProgramWithSource failed (err=%d)%s%s\\n", err, tag ? " building " : "", tag ? tag : "");\n'
+    "            fflush(stderr);\n"
+    '            GGML_LOG_ERROR("OpenCL error creating program");\n'
+    "            if (fatal) exit(1);\n"
+    "            return NULL;\n"
+    "        }"
+)
+if "clCreateProgramWithSource failed" not in osrc and create_prog_err_old in osrc:
+    osrc = osrc.replace(create_prog_err_old, create_prog_err_new, 1)
+
 compile_err_old = '        GGML_LOG_ERROR("ggml_opencl: kernel compile error (err=%d)%s%s:\\n\\n%s\\n", err, tag ? " building " : "", tag ? tag : "", program_log);'
 compile_err_new = (
     '        fprintf(stderr, "[KORA-OCL-ERR] kernel compile error (err=%d)%s%s:\\n%s\\n", err, tag ? " building " : "", tag ? tag : "", program_log ? program_log : "(empty build log)");\n'
@@ -994,12 +1275,31 @@ compile_err_new = (
 if "[KORA-OCL-ERR] kernel compile error" not in osrc and compile_err_old in osrc:
     osrc = osrc.replace(compile_err_old, compile_err_new, 1)
 
+cache_save_old = (
+    "    if (p != nullptr) {\n"
+    "        cl_program_cache_try_save(backend_ctx->program_cache, p, dev, program_buffer, compile_opts);\n"
+    "    }"
+)
+cache_save_new = (
+    "    if (p != nullptr) {\n"
+    "        cl_program_cache_try_save(backend_ctx->program_cache, p, dev, program_buffer, compile_opts);\n"
+    "        static int kora_ocl_built_cnt = 0;\n"
+    "        ++kora_ocl_built_cnt;\n"
+    "        if (kora_ocl_built_cnt == 1 || kora_ocl_built_cnt % 15 == 0) {\n"
+    '            fprintf(stderr, "[KORA-OCL] compiled OpenCL kernel program #%d\\n", kora_ocl_built_cnt);\n'
+    "            fflush(stderr);\n"
+    "        }\n"
+    "    }"
+)
+if "kora_ocl_built_cnt" not in osrc and cache_save_old in osrc:
+    osrc = osrc.replace(cache_save_old, cache_save_new, 1)
+
 load_start_anchor = '    GGML_LOG_INFO("ggml_opencl: loading OpenCL kernels");'
 if "[KORA-OCL] loading OpenCL kernels" not in osrc and load_start_anchor in osrc:
     osrc = osrc.replace(
         load_start_anchor,
         load_start_anchor + "\n"
-        '    fprintf(stderr, "[KORA-OCL] loading OpenCL kernels (cache=%s)...\\n", getenv("GGML_OPENCL_KERNEL_CACHE_DIR") ? "on" : "off");\n'
+        '    fprintf(stderr, "[KORA-OCL] loading OpenCL kernels (cache=%s, qkvFuse=%d)...\\n", getenv("GGML_OPENCL_KERNEL_CACHE_DIR") ? "on" : "off", kora_ocl_fused_qkv_enabled() ? 1 : 0);\n'
         "    fflush(stderr);",
         1,
     )
