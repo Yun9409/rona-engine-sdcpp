@@ -591,7 +591,7 @@ git init /tmp/native-build/sdcpp
 git -C /tmp/native-build/sdcpp remote add origin https://github.com/leejet/stable-diffusion.cpp.git
 git -C /tmp/native-build/sdcpp fetch --depth 1 origin "$SDCPP_REF"
 git -C /tmp/native-build/sdcpp checkout FETCH_HEAD
-git -C /tmp/native-build/sdcpp submodule update --init --depth 1 ggml || \
+git -C /tmp/native-build/sdcpp submodule update --init --depth 1 ggml thirdparty/libwebp thirdparty/libwebm || \
   git -C /tmp/native-build/sdcpp submodule update --init --recursive
 echo "Pinned leejet/stable-diffusion.cpp HEAD: $(git -C /tmp/native-build/sdcpp log -1 --oneline)"
 echo "Pinned leejet/ggml HEAD: $(git -C /tmp/native-build/sdcpp/ggml log -1 --oneline)"
