@@ -1340,6 +1340,14 @@ if [ ! -f /tmp/host-toolchain.cmake ]; then
   printf 'set(CMAKE_SYSTEM_NAME Linux)\nset(CMAKE_C_COMPILER /usr/bin/cc)\nset(CMAKE_CXX_COMPILER /usr/bin/c++)\n' > /tmp/host-toolchain.cmake
 fi
 
+# OpenCL Adreno precompiled binary kernel toggle (with automatic fallback if unsupported/fetch fails)
+SD_OPENCL_BIN_KERNELS="${SD_OPENCL_BIN_KERNELS:-ON}"
+# Keep GGML_OPENMP=OFF by default on Android NDK static builds (BUILD_SHARED_LIBS=OFF, c++_static):
+# enabling OpenMP links libomp.so dynamically (breaking static ELF invariants) and causes thread
+# contention with ggml's own pthread pool on big.LITTLE Android CPUs. Use ggml's native pthread pool +
+# GGML_CPU_KLEIDIAI=ON + GGML_LLAMAFILE=ON instead. Opt-in via SD_ENABLE_OPENMP=ON only if static libomp is verified.
+SD_ENABLE_OPENMP="${SD_ENABLE_OPENMP:-OFF}"
+
 # Cross-compile static 16KB-aligned sd-server & sd-cli with Hexagon NPU + OpenCL (Adreno) + Vulkan GPU + CPU
 # inside ghcr.io/snapdragon-toolchain/arm64-android:v0.8 (reusing HEXAGON_SDK_ROOT / HEXAGON_TOOLS_ROOT)
 SD_BUILT_HEXAGON=0
@@ -1353,8 +1361,10 @@ GLSLC=$(which glslc 2>/dev/null || find "$NDK" /usr -name glslc 2>/dev/null | he
 VK_LIB=$(find "$NDK" -path "*/aarch64-linux-android/28/libvulkan.so" 2>/dev/null | head -n 1)
 HOST_CC=$(which gcc || which cc || which clang)
 HOST_CXX=$(which g++ || which c++ || which clang++)
+SD_OPENCL_BIN_KERNELS="${SD_OPENCL_BIN_KERNELS:-ON}"
+SD_ENABLE_OPENMP="${SD_ENABLE_OPENMP:-OFF}"
 printf 'set(CMAKE_SYSTEM_NAME Linux)\nset(CMAKE_C_COMPILER %s)\nset(CMAKE_CXX_COMPILER %s)\n' "$HOST_CC" "$HOST_CXX" > /tmp/host-tc.cmake
-echo "SD Container NDK=$NDK HEX=$HEX HEX_TOOLS=$HEX_TOOLS GLSLC=$GLSLC VK_LIB=$VK_LIB"
+echo "SD Container NDK=$NDK HEX=$HEX HEX_TOOLS=$HEX_TOOLS GLSLC=$GLSLC VK_LIB=$VK_LIB ADRENO_BIN_KERNELS=$SD_OPENCL_BIN_KERNELS OPENMP=$SD_ENABLE_OPENMP"
 if [ -z "$GLSLC" ] || [ -z "$VK_LIB" ]; then
   echo "ERROR: Container glslc ($GLSLC) or NDK libvulkan.so ($VK_LIB) missing"
   exit 1
@@ -1367,53 +1377,101 @@ EXTRA_HEX_FLAGS=()
 if [ -n "$HEX_TOOLS" ] && [ -d "$HEX_TOOLS" ]; then
   EXTRA_HEX_FLAGS+=(-DHEXAGON_TOOLS_ROOT="$HEX_TOOLS")
 fi
-rm -rf build-sd-npu
-cmake -S . -B build-sd-npu -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-  -DANDROID_ABI=arm64-v8a \
-  -DANDROID_PLATFORM=android-28 \
-  -DANDROID_STL=c++_static \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_C_FLAGS="-O3 -march=armv8.7a+fp16+dotprod+i8mm -D_GNU_SOURCE" \
-  -DCMAKE_CXX_FLAGS="-O3 -march=armv8.7a+fp16+dotprod+i8mm -D_GNU_SOURCE" \
-  -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
-  -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH \
-  -DBUILD_SHARED_LIBS=OFF \
-  -DSD_BUILD_SHARED_LIBS=OFF \
-  -DSD_BUILD_SHARED_GGML_LIB=OFF \
-  -DSD_USE_UPSTREAM_GGML=OFF \
-  -DGGML_STATIC=ON \
-  -DGGML_BACKEND_DL=OFF \
-  -DPREBUILT_LIB_DIR=android_aarch64 \
-  -DGGML_HEXAGON=ON \
-  -DHEXAGON_SDK_ROOT="$HEX" \
-  "${EXTRA_HEX_FLAGS[@]}" \
-  -DGGML_OPENMP=OFF \
-  -DGGML_NATIVE=OFF \
-  -DSD_OPENSSL=OFF \
-  -DSD_WEBP=ON \
-  -DSD_WEBM=ON \
-  -DSD_USE_SYSTEM_WEBP=OFF \
-  -DSD_USE_SYSTEM_WEBM=OFF \
-  -DSD_BUILD_EXAMPLES=ON \
-  -DSD_SERVER_BUILD_FRONTEND=OFF \
-  -DSD_OPENCL=ON \
-  -DGGML_OPENCL=ON \
-  -DGGML_OPENCL_EMBED_KERNELS=ON \
-  -DGGML_OPENCL_USE_ADRENO_KERNELS=ON \
-  -DGGML_OPENCL_SMALL_ALLOC=ON \
-  -DOpenCL_INCLUDE_DIR=/opt/sd-ocl-sdk/include \
-  -DOpenCL_LIBRARY=/opt/sd-ocl-sdk/lib/libOpenCL.a \
-  -DSD_VULKAN=ON \
-  -DGGML_VULKAN=ON \
-  -DGGML_VULKAN_COOPMAT=OFF \
-  -DGGML_VULKAN_COOPMAT2=OFF \
-  -DVulkan_GLSLC_EXECUTABLE="$GLSLC" \
-  -DVulkan_LIBRARY="$VK_LIB" \
-  -DVulkan_INCLUDE_DIR=/opt/vk-sdk/include \
-  -DSPIRV-Headers_DIR=/opt/vk-sdk/share/cmake/SPIRV-Headers \
-  -DGGML_VULKAN_SHADERS_GEN_TOOLCHAIN=/tmp/host-tc.cmake
-cmake --build build-sd-npu --target sd-server sd-cli -j"$(nproc)"
+HAS_OCL_BIN_FETCH=0
+if grep -rq "GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH" ggml/CMakeLists.txt ggml/src/ggml-opencl/CMakeLists.txt 2>/dev/null; then
+  HAS_OCL_BIN_FETCH=1
+fi
+configure_sd_npu() {
+  local kleidi_flag="$1"
+  local llamafile_flag="$2"
+  local ocl_bin_flag="$3"
+  local extra_ocl_flags=(-DGGML_OPENCL_USE_ADRENO_BIN_KERNELS="$ocl_bin_flag")
+  if [ "$HAS_OCL_BIN_FETCH" -eq 1 ]; then
+    extra_ocl_flags+=(-DGGML_OPENCL_ADRENO_BIN_KERNELS_FETCH="$ocl_bin_flag")
+  fi
+  rm -rf build-sd-npu
+  cmake -S . -B build-sd-npu -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=arm64-v8a \
+    -DANDROID_PLATFORM=android-28 \
+    -DANDROID_STL=c++_static \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_FLAGS="-O3 -march=armv8.7a+fp16+dotprod+i8mm -D_GNU_SOURCE" \
+    -DCMAKE_CXX_FLAGS="-O3 -march=armv8.7a+fp16+dotprod+i8mm -D_GNU_SOURCE" \
+    -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
+    -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DSD_BUILD_SHARED_LIBS=OFF \
+    -DSD_BUILD_SHARED_GGML_LIB=OFF \
+    -DSD_USE_UPSTREAM_GGML=OFF \
+    -DGGML_STATIC=ON \
+    -DGGML_BACKEND_DL=OFF \
+    -DPREBUILT_LIB_DIR=android_aarch64 \
+    -DGGML_HEXAGON=ON \
+    -DHEXAGON_SDK_ROOT="$HEX" \
+    ${EXTRA_HEX_FLAGS[@]+"${EXTRA_HEX_FLAGS[@]}"} \
+    -DGGML_CPU_KLEIDIAI="$kleidi_flag" \
+    -DGGML_LLAMAFILE="$llamafile_flag" \
+    -DGGML_OPENMP="$SD_ENABLE_OPENMP" \
+    -DGGML_NATIVE=OFF \
+    -DSD_OPENSSL=OFF \
+    -DSD_WEBP=ON \
+    -DSD_WEBM=ON \
+    -DSD_USE_SYSTEM_WEBP=OFF \
+    -DSD_USE_SYSTEM_WEBM=OFF \
+    -DSD_BUILD_EXAMPLES=ON \
+    -DSD_SERVER_BUILD_FRONTEND=OFF \
+    -DSD_OPENCL=ON \
+    -DGGML_OPENCL=ON \
+    -DGGML_OPENCL_EMBED_KERNELS=ON \
+    -DGGML_OPENCL_USE_ADRENO_KERNELS=ON \
+    "${extra_ocl_flags[@]}" \
+    -DGGML_OPENCL_SMALL_ALLOC=ON \
+    -DOpenCL_INCLUDE_DIR=/opt/sd-ocl-sdk/include \
+    -DOpenCL_LIBRARY=/opt/sd-ocl-sdk/lib/libOpenCL.a \
+    -DSD_VULKAN=ON \
+    -DGGML_VULKAN=ON \
+    -DGGML_VULKAN_COOPMAT=OFF \
+    -DGGML_VULKAN_COOPMAT2=OFF \
+    -DVulkan_GLSLC_EXECUTABLE="$GLSLC" \
+    -DVulkan_LIBRARY="$VK_LIB" \
+    -DVulkan_INCLUDE_DIR=/opt/vk-sdk/include \
+    -DSPIRV-Headers_DIR=/opt/vk-sdk/share/cmake/SPIRV-Headers \
+    -DGGML_VULKAN_SHADERS_GEN_TOOLCHAIN=/tmp/host-tc.cmake
+}
+try_sd_npu_build() {
+  local kleidi_flag="$1"
+  local llamafile_flag="$2"
+  local ocl_bin_flag="$3"
+  echo "=== Attempting SD NPU build: KLEIDIAI=$kleidi_flag LLAMAFILE=$llamafile_flag ADRENO_BIN_KERNELS=$ocl_bin_flag (fetch=$HAS_OCL_BIN_FETCH) OPENMP=$SD_ENABLE_OPENMP ==="
+  configure_sd_npu "$kleidi_flag" "$llamafile_flag" "$ocl_bin_flag" \
+    && cmake --build build-sd-npu --target sd-server sd-cli -j"$(nproc)"
+}
+build_sd_npu_with_fallbacks() {
+  if try_sd_npu_build ON ON "$SD_OPENCL_BIN_KERNELS"; then
+    return 0
+  fi
+  if [ "$SD_OPENCL_BIN_KERNELS" = "ON" ]; then
+    echo "Fallback (sd-npu): retrying with GGML_OPENCL_USE_ADRENO_BIN_KERNELS=OFF..."
+    if try_sd_npu_build ON ON OFF; then
+      return 0
+    fi
+  fi
+  echo "Fallback (sd-npu): retrying with GGML_CPU_KLEIDIAI=OFF..."
+  if try_sd_npu_build OFF ON "$SD_OPENCL_BIN_KERNELS"; then
+    return 0
+  fi
+  echo "Fallback (sd-npu): retrying with GGML_LLAMAFILE=OFF..."
+  if try_sd_npu_build ON OFF "$SD_OPENCL_BIN_KERNELS"; then
+    return 0
+  fi
+  echo "Fallback (sd-npu): retrying safe baseline flags (KLEIDIAI=OFF LLAMAFILE=OFF ADRENO_BIN_KERNELS=OFF)..."
+  if try_sd_npu_build OFF OFF OFF; then
+    return 0
+  fi
+  return 1
+}
+build_sd_npu_with_fallbacks
 for T in $(ninja -C build-sd-npu -t targets all 2>/dev/null | cut -d: -f1 | grep -E '^(ggml-htp.*|htp-v[0-9]+)$' | sort -u); do
   echo "Building SD Hexagon DSP skeleton target: $T"
   cmake --build build-sd-npu --target "$T" -j"$(nproc)"
@@ -1422,6 +1480,8 @@ SD_NPU_EOF
   docker run --rm --platform linux/amd64 \
     -u "$(id -u):$(id -g)" \
     -e HOME=/tmp \
+    -e SD_OPENCL_BIN_KERNELS="$SD_OPENCL_BIN_KERNELS" \
+    -e SD_ENABLE_OPENMP="$SD_ENABLE_OPENMP" \
     -v /tmp/native-build/sdcpp:/workspace/sdcpp \
     -v /tmp/vk-sdk:/opt/vk-sdk:ro \
     -v /tmp/sd-ocl-sdk:/opt/sd-ocl-sdk:ro \
@@ -1481,6 +1541,10 @@ for ELF in "$OUT_DIR"/libsd_server.so "$OUT_DIR"/libsd_cli.so; do
   readelf -d "$ELF" | grep -q "libvulkan.so"
   if readelf -d "$ELF" | grep -qE "libc\+\+_shared\.so|libOpenCL\.so|libggml\.so|libggml-hexagon\.so|libwebp\.so|libwebm\.so"; then
     echo "ERROR: $ELF has unexpected dynamic library dependency"
+    exit 1
+  fi
+  if [ "${SD_ENABLE_OPENMP:-OFF}" != "ON" ] && readelf -d "$ELF" | grep -q "libomp\.so"; then
+    echo "ERROR: $ELF unexpectedly depends on libomp.so"
     exit 1
   fi
   python3 -c 'import struct,sys; p=sys.argv[1]; f=open(p,"rb"); eh=f.read(64); assert eh[:4]==b"\x7fELF" and eh[4]==2; off,=struct.unpack_from("<Q",eh,32); sz,n=struct.unpack_from("<HH",eh,54); f.seek(off); ph=f.read(sz*n); aligns=[struct.unpack_from("<Q",ph,i*sz+48)[0] for i in range(n) if struct.unpack_from("<I",ph,i*sz)[0]==1]; bad=[hex(a) for a in aligns if a<0x4000]; assert aligns and not bad, f"{p} PT_LOAD align < 16KB (0x4000): {bad}"; print(f"OK {p} PT_LOAD aligns={[hex(a) for a in aligns]}")' "$ELF"
