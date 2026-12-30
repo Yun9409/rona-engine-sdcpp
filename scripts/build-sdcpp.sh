@@ -588,14 +588,14 @@ fi
 rm -rf /tmp/native-build/sdcpp
 git init /tmp/native-build/sdcpp
 git -C /tmp/native-build/sdcpp remote add origin https://github.com/l3utterfly/stable-diffusion.cpp.git
-SDCPP_REF="${SDCPP_REF:-855b53a212a5c60e21ade6db8e9b942d731ef4f6}"
+SDCPP_REF="${SDCPP_REF:-578c4ce85f1b73a5aefe184ec293437727797267}"
 git -C /tmp/native-build/sdcpp fetch --depth 1 origin "$SDCPP_REF"
 git -C /tmp/native-build/sdcpp checkout FETCH_HEAD
 git -C /tmp/native-build/sdcpp submodule update --init --depth 1 ggml thirdparty/libwebp thirdparty/libwebm || \
   git -C /tmp/native-build/sdcpp submodule update --init --recursive
 echo "Pinned l3utterfly/stable-diffusion.cpp HEAD: $(git -C /tmp/native-build/sdcpp log -1 --oneline)"
 echo "Pinned l3utterfly/ggml HEAD: $(git -C /tmp/native-build/sdcpp/ggml log -1 --oneline)"
-# Apply verified Android/Adreno OpenCL + Hexagon NPU + SD server patches on pinned upstream commit (855b53a) + ggml (797b4b3)
+# Apply verified Android/Adreno OpenCL + Hexagon NPU + SD server patches on pinned upstream commit (578c4ce) + ggml (416b1432)
 python3 - << 'PY_SD_PATCH'
 from pathlib import Path
 
@@ -630,34 +630,44 @@ ghex_src = ghex_src.replace(old_uri, new_uri, 1)
 # and ensure cache_hit re-verifies repacking for disk-reloaded weights under params-backend=all=disk.
 gc_sig_anchor = "static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {"
 gc_helper_and_sig = (
-    "static void kora_hexagon_safe_repack_tensor(ggml_tensor * src0, ggml_hexagon_session * sess) {\n"
-    "    if (src0 == nullptr || src0->data == nullptr || src0->buffer == nullptr || !htp_needs_repack(src0)) {\n"
+    "static void kora_hexagon_safe_repack_tensor(ggml_tensor * weight, ggml_hexagon_session * sess) {\n"
+    "    if (weight == nullptr) {\n"
     "        return;\n"
     "    }\n"
-    "    if (!ggml_backend_buffer_is_hexagon(src0->buffer)) {\n"
+    "    ggml_tensor * src0 = htp_is_tile_slice(weight) ? weight->view_src : weight;\n"
+    "    if (src0 == nullptr || src0->data == nullptr || src0->buffer == nullptr) {\n"
     "        return;\n"
     "    }\n"
-    "    auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(src0->buffer->context);\n"
-    "    const size_t req_size = ggml_nbytes(src0);\n"
-    "    const size_t buf_size = ggml_backend_buffer_get_size(src0->buffer);\n"
-    "    if (sbuf == nullptr || sbuf->base() == nullptr || req_size == 0 || buf_size < req_size) {\n"
-    "        return;\n"
+    "    if (htp_needs_repack(src0)) {\n"
+    "        if (!ggml_backend_buffer_is_hexagon(src0->buffer)) {\n"
+    "            return;\n"
+    "        }\n"
+    "        auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(src0->buffer->context);\n"
+    "        const size_t req_size = ggml_nbytes(src0);\n"
+    "        const size_t buf_size = ggml_backend_buffer_get_size(src0->buffer);\n"
+    "        if (sbuf == nullptr || sbuf->base() == nullptr || req_size == 0 || buf_size < req_size) {\n"
+    "            return;\n"
+    "        }\n"
+    "        const uintptr_t base_addr = (uintptr_t) sbuf->base();\n"
+    "        const uintptr_t data_addr = (uintptr_t) src0->data;\n"
+    "        if (data_addr < base_addr || (data_addr - base_addr) > (buf_size - req_size)) {\n"
+    "            return;\n"
+    "        }\n"
+    '        HEX_TRACE("repack.begin tensor=%s bytes=%zu\\n", src0->name, req_size);\n'
+    '        HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\\n", sess->c_name(), htp_format_tensor(src0, HTP_OPFMT_TENSOR).c_str(), req_size);\n'
+    "        std::vector<uint8_t> raw(req_size);\n"
+    "        memcpy(raw.data(), src0->data, raw.size());\n"
+    "        htp_repack_tensor_tiled(src0, raw.data(), raw.size());\n"
+    "        auto * extra = (htp_tensor_extra *) src0->extra;\n"
+    "        if (extra != nullptr) {\n"
+    "            extra->flags |= HTP_TENSOR_TILED;\n"
+    "        }\n"
+    '        HEX_TRACE("repack.end tensor=%s\\n", src0->name);\n'
     "    }\n"
-    "    const uintptr_t base_addr = (uintptr_t) sbuf->base();\n"
-    "    const uintptr_t data_addr = (uintptr_t) src0->data;\n"
-    "    if (data_addr < base_addr || (data_addr - base_addr) > (buf_size - req_size)) {\n"
-    "        return;\n"
+    "    if (src0 != weight && weight->extra && src0->extra) {\n"
+    "        auto * extra = static_cast<htp_tensor_extra *>(weight->extra);\n"
+    "        extra->flags |= static_cast<htp_tensor_extra *>(src0->extra)->flags & (HTP_TENSOR_TILED | HTP_TENSOR_WEIGHT);\n"
     "    }\n"
-    '    HEX_TRACE("repack.begin tensor=%s bytes=%zu\\n", src0->name, req_size);\n'
-    '    HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\\n", sess->c_name(), htp_format_tensor(src0, HTP_OPFMT_TENSOR).c_str(), req_size);\n'
-    "    std::vector<uint8_t> raw(req_size);\n"
-    "    memcpy(raw.data(), src0->data, raw.size());\n"
-    "    htp_repack_tensor_tiled(src0, raw.data(), raw.size());\n"
-    "    auto * extra = (htp_tensor_extra *) src0->extra;\n"
-    "    if (extra != nullptr) {\n"
-    "        extra->flags |= HTP_TENSOR_TILED;\n"
-    "    }\n"
-    '    HEX_TRACE("repack.end tensor=%s\\n", src0->name);\n'
     "}\n\n"
     + gc_sig_anchor
 )
@@ -676,9 +686,12 @@ gc_cache_hit_new = (
     "    if (cache_hit) {\n"
     "        nodes_ptr = &sess->cached_nodes;\n"
     "        for (const auto & node : *nodes_ptr) {\n"
-    "            if (node.opcode == HTP_OP_MUL_MAT || node.opcode == HTP_OP_MUL_MAT_ID ||\n"
-    "                node.opcode == HTP_OP_MUL_MAT_SEGMENTED || node.opcode == HTP_OP_GET_ROWS) {\n"
+    "            if (node.node != nullptr && (node.opcode == HTP_OP_MUL_MAT || node.opcode == HTP_OP_MUL_MAT_ID ||\n"
+    "                node.opcode == HTP_OP_MUL_MAT_SEGMENTED || node.opcode == HTP_OP_MUL_MAT_EX || node.opcode == HTP_OP_GET_ROWS)) {\n"
     "                kora_hexagon_safe_repack_tensor(node.node->src[0], sess);\n"
+    "                if (node.opcode == HTP_OP_MUL_MAT_EX && ggml_get_op_params_i32(node.node, 4) == GGML_MUL_MAT_EX_SWIGLU) {\n"
+    "                    kora_hexagon_safe_repack_tensor(node.node->src[9], sess);\n"
+    "                }\n"
     "            }\n"
     "        }\n"
     "    } else {"
@@ -689,24 +702,37 @@ ghex_src = ghex_src.replace(gc_cache_hit_old, gc_cache_hit_new, 1)
 
 gc_inline_repack_old = (
     "            if (node.opcode == HTP_OP_MUL_MAT || node.opcode == HTP_OP_MUL_MAT_ID ||\n"
-    "                node.opcode == HTP_OP_MUL_MAT_SEGMENTED || node.opcode == HTP_OP_GET_ROWS) {\n"
-    "                ggml_tensor * src0 = node.node->src[0];\n"
-    "                if (htp_needs_repack(src0)) {\n"
-    '                    HEX_TRACE("repack.begin tensor=%s bytes=%zu\\n", src0->name, ggml_nbytes(src0));\n'
-    '                    HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\\n", sess->c_name(), htp_format_tensor(src0, HTP_OPFMT_TENSOR).c_str(), ggml_nbytes(src0));\n'
-    "                    std::vector<uint8_t> raw(ggml_nbytes(src0));\n"
-    "                    memcpy(raw.data(), src0->data, raw.size());\n"
-    "                    htp_repack_tensor_tiled(src0, raw.data(), raw.size());\n"
-    "                    auto * extra = (htp_tensor_extra *) src0->extra;\n"
-    "                    extra->flags |= HTP_TENSOR_TILED;\n"
-    '                    HEX_TRACE("repack.end tensor=%s\\n", src0->name);\n'
+    "                node.opcode == HTP_OP_MUL_MAT_SEGMENTED || node.opcode == HTP_OP_MUL_MAT_EX || node.opcode == HTP_OP_GET_ROWS) {\n"
+    "                auto prepare_weight = [&](ggml_tensor * weight) {\n"
+    "                    ggml_tensor * src0 = htp_is_tile_slice(weight) ? weight->view_src : weight;\n"
+    "                    if (htp_needs_repack(src0)) {\n"
+    '                        HEX_TRACE("repack.begin tensor=%s bytes=%zu\\n", src0->name, ggml_nbytes(src0));\n'
+    '                        HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\\n", sess->c_name(), htp_format_tensor(src0, HTP_OPFMT_TENSOR).c_str(), ggml_nbytes(src0));\n'
+    "                        std::vector<uint8_t> raw(ggml_nbytes(src0));\n"
+    "                        memcpy(raw.data(), src0->data, raw.size());\n"
+    "                        htp_repack_tensor_tiled(src0, raw.data(), raw.size());\n"
+    "                        auto * extra = (htp_tensor_extra *) src0->extra;\n"
+    "                        extra->flags |= HTP_TENSOR_TILED;\n"
+    '                        HEX_TRACE("repack.end tensor=%s\\n", src0->name);\n'
+    "                    }\n"
+    "                    if (src0 != weight && weight->extra && src0->extra) {\n"
+    "                        auto * extra = static_cast<htp_tensor_extra *>(weight->extra);\n"
+    "                        extra->flags |= static_cast<htp_tensor_extra *>(src0->extra)->flags & (HTP_TENSOR_TILED | HTP_TENSOR_WEIGHT);\n"
+    "                    }\n"
+    "                };\n"
+    "                prepare_weight(node.node->src[0]);\n"
+    "                if (node.opcode == HTP_OP_MUL_MAT_EX && ggml_get_op_params_i32(n, 4) == GGML_MUL_MAT_EX_SWIGLU) {\n"
+    "                    prepare_weight(node.node->src[9]);\n"
     "                }\n"
     "            }"
 )
 gc_inline_repack_new = (
     "            if (node.opcode == HTP_OP_MUL_MAT || node.opcode == HTP_OP_MUL_MAT_ID ||\n"
-    "                node.opcode == HTP_OP_MUL_MAT_SEGMENTED || node.opcode == HTP_OP_GET_ROWS) {\n"
+    "                node.opcode == HTP_OP_MUL_MAT_SEGMENTED || node.opcode == HTP_OP_MUL_MAT_EX || node.opcode == HTP_OP_GET_ROWS) {\n"
     "                kora_hexagon_safe_repack_tensor(node.node->src[0], sess);\n"
+    "                if (node.opcode == HTP_OP_MUL_MAT_EX && ggml_get_op_params_i32(n, 4) == GGML_MUL_MAT_EX_SWIGLU) {\n"
+    "                    kora_hexagon_safe_repack_tensor(node.node->src[9], sess);\n"
+    "                }\n"
     "            }"
 )
 if gc_inline_repack_old not in ghex_src:

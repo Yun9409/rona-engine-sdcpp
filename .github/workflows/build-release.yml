@@ -7,13 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.5)'
+        description: 'Release tag (e.g. v1.0.6)'
         required: true
-        default: 'v1.0.5'
+        default: 'v1.0.6'
       upstream_ref:
-        description: 'Upstream l3utterfly/stable-diffusion.cpp ref/SHA (default: 855b53a)'
+        description: 'Upstream stable-diffusion.cpp ref/SHA (default: 578c4ce)'
         required: false
-        default: '855b53a212a5c60e21ade6db8e9b942d731ef4f6'
+        default: '578c4ce85f1b73a5aefe184ec293437727797267'
 
 permissions:
   contents: write
@@ -42,7 +42,7 @@ jobs:
           cmake --install /tmp/vulkan-headers-src/build
       - name: Build ARM64 static 16KB-aligned sd-server, sd-cli & Hexagon HTP skeletons
         env:
-          SDCPP_REF: ${{ inputs.upstream_ref || '855b53a212a5c60e21ade6db8e9b942d731ef4f6' }}
+          SDCPP_REF: ${{ inputs.upstream_ref || '578c4ce85f1b73a5aefe184ec293437727797267' }}
         run: bash scripts/build-sdcpp.sh dist/arm64-v8a
       - name: Package & Publish Release
         env:
@@ -64,9 +64,9 @@ jobs:
             "tag": "${TAG}",
             "upstream": {
               "repo": "l3utterfly/stable-diffusion.cpp",
-              "sha": "${SDCPP_SHA:-855b53a212a5c60e21ade6db8e9b942d731ef4f6}",
-              "shortSha": "${SDCPP_SHORT:-855b53a}",
-              "ggml": "${SDCPP_GGML_SHORT:-797b4b3}"
+              "sha": "${SDCPP_SHA:-578c4ce85f1b73a5aefe184ec293437727797267}",
+              "shortSha": "${SDCPP_SHORT:-578c4ce}",
+              "ggml": "${SDCPP_GGML_SHORT:-416b1432}"
             },
             "features": ["hexagon-htp-sphal", "hexagon-dma64", "opencl-adreno", "vulkan", "vid_gen", "webm", "webp", "eager-load"],
             "asset": {
@@ -76,5 +76,5 @@ jobs:
             }
           }
           EOF
-          gh release create "$TAG" "${ZIP_NAME}" manifest.json SHA256SUMS.txt --title "rona-engine-sdcpp $TAG" --notes "ARM64 16KB-aligned stable-diffusion.cpp (855b53a + ggml 797b4b3) prebuilt binaries with Hexagon NPU v81 sphal loader, DMA64 64-slot eviction & weight block cap, safe repack bounds guard, transient dspqueue_peek retry, Adreno OpenCL, Vulkan, and WebM/WebP support." || \
+          gh release create "$TAG" "${ZIP_NAME}" manifest.json SHA256SUMS.txt --title "rona-engine-sdcpp $TAG" --notes "ARM64 16KB-aligned stable-diffusion.cpp (${SDCPP_SHORT:-578c4ce} + ggml ${SDCPP_GGML_SHORT:-416b1432}) prebuilt binaries with Hexagon streaming buffer reuse, latest Hexagon DiT kernels, non-Hexagon tensor guard, v81 sphal loader, safe repack bounds guard, transient dspqueue_peek retry, Adreno OpenCL, Vulkan, and WebM/WebP support." || \
           gh release upload "$TAG" "${ZIP_NAME}" manifest.json SHA256SUMS.txt --clobber
